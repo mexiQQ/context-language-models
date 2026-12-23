@@ -76,7 +76,7 @@ walkthrough = logging.getLogger("clm_harness.walkthrough")
 _PROMPTS_PATH = Path(__file__).resolve().parent / "prompts.yaml"
 with _PROMPTS_PATH.open(encoding="utf-8") as _fh:
     _PROMPTS: dict[str, Any] = yaml.safe_load(_fh)
-_SYSTEM_TEMPLATE: str = _PROMPTS["system_template"]
+_SYSTEM_TEMPLATE: str = "".join(_PROMPTS["system_template"])
 _OBS_CFG: dict[str, Any] = _PROMPTS["observation"]
 
 _ABORT_EXCEPTIONS = (
@@ -126,19 +126,30 @@ _REMOVED_KWARGS = frozenset({
 })
 
 
+# 阅读路线：Harbor 创建 ClmAgent → setup 准备沙箱 → run 组装初始消息并启动循环。
+# 对照 Mini-SWE-Agent 的 step()，这里的一轮分散在 run 的 while 循环里：
+#   预算检查 → 模型推理 → 解析动作 → 执行 Bash 并同步历史 → 追加本轮消息 → 判断退出与计步。
+# 下方的 ctx_turn_is_free 和 _extract_tool_call 是循环调用的辅助函数，不是程序入口。
+
+
 def ctx_turn_is_free(*, ctx_changed: bool, return_code: int, task_output_empty: bool) -> bool:
     """Decide whether a completed bash turn consumes a task step: only a pure
     compaction -- mirror changed, no task output, exit 0 -- is free."""
+    # “免费”只是不扣任务步数；本轮已经调用了模型，仍会计入调用次数和 token 用量。
+    # ctx_changed 表示编辑已被接受，不要求 token 数一定减少。
     return bool(ctx_changed and task_output_empty and return_code == 0)
 
 
 def _is_context_overflow(exc: BaseException) -> bool:
+    # 同一类超窗错误可能以 LiteLLM 异常或服务端错误文本返回。原样重发无法缩短请求。
     if isinstance(exc, litellm.exceptions.ContextWindowExceededError):
         return True
     return bool(_CONTEXT_OVERFLOW_RE.search(str(exc)))
 
 
 def _extract_tool_call(msg: dict) -> dict[str, Any]:
+    # 把模型的 assistant 消息解析成一个动作。与 mini-swe-agent 逐个执行动作不同，
+    # 这里仅取第一个调用，并同步改写 msg，保证写入历史的调用与后续工具结果一一对应。
     tool_calls = msg.get("tool_calls")
     if not tool_calls:
         return {"type": "no_tool_call", "tool_call_id": None}
@@ -165,6 +176,7 @@ def _extract_tool_call(msg: dict) -> dict[str, Any]:
     # Some servers infer a type for untyped tool arguments, so a numeric-looking
     # command can arrive as an int rather than a str.
     command = str(args.get("command") or "").strip()
+    # done 只是识别出提交命令，不代表现在就退出。run 仍会执行命令，再检查策略、退出码和输出。
     if is_submit_command(command):
         return {"type": "done", "command": command, "tool_call_id": tool_call_id}
     return {"type": "command", "command": command, "tool_call_id": tool_call_id}
@@ -248,6 +260,7 @@ class ClmAgent(BaseAgent):
         finish_policy: str = "submit",
         **kwargs: Any,
     ) -> None:
+        # 构造阶段只组装组件，不发起推理。Harbor 传入运行参数，具体任务文本要到 run 才拿到。
         removed = sorted(k for k in kwargs if k in _REMOVED_KWARGS)
         if removed:
             raise ValueError(
@@ -255,6 +268,7 @@ class ClmAgent(BaseAgent):
                 "experimental features that are not part of this release. Remove them from "
                 "the agent kwargs.")
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
+        # 结束策略有两处用途：生成系统提示中的提交说明，以及决定是否接受模型的提交信号。
         self.finish_policy = FinishPolicy(finish_policy)
         self.max_steps = int(max_steps)
         # temperature / top_p may be disabled by passing "none"/"" (some endpoints
@@ -266,6 +280,7 @@ class ClmAgent(BaseAgent):
         self.command_timeout = int(command_timeout)
         self.persistent_bash = self._as_bool(persistent_bash)
         self.observation_max_chars = int(observation_max_chars)
+        # 区分两种 token 上限：max_tokens 限制单次生成；这里的预算限制跨轮保留的上下文。
         self.context_budget_tokens = self._parse_budget(context_budget_tokens)
         self.context_budget_reserve_tokens = int(context_budget_reserve_tokens)
         self.nudge_ratios = sorted(
@@ -295,6 +310,7 @@ class ClmAgent(BaseAgent):
         if want_hint != "default":
             raise ValueError(f"ctx_hint must be auto|default, got {self.ctx_hint!r}")
         self.ctx_hint_used = want_hint
+        # 预算控制器决定何时提醒、回滚或停止；具体哪些内容值得保留，通常由模型自己决定。
         self._budget = BudgetController(
             self.context_budget_tokens,
             reserve_tokens=self.context_budget_reserve_tokens,
@@ -306,6 +322,7 @@ class ClmAgent(BaseAgent):
             protect_prefix=_PROTECT,
             compaction_hint=hint,
         )
+        # 任务步数和模型调用次数分开限制：即使模型一直做免费编辑，也不能无限调用。
         self.finalize_nudge_turns = int(finalize_nudge_turns)
         self.finalize_message = finalize_message
         if lm_call_cap is None or (isinstance(lm_call_cap, str)
@@ -333,6 +350,8 @@ class ClmAgent(BaseAgent):
         self.cost: float = 0.0
         self._skills = SkillMount(skill_dirs, skill_env_keys, skill_mount_dir)
         self._protect = _PROTECT
+        # ContextEnv 包装 Harbor 的沙箱操作：维护镜像、执行命令、检查编辑并生成反馈。
+        # 它与预算控制器共享受保护前缀的长度，初始为 system 和第一条 user 消息。
         self._ctx = ContextEnv(
             paths=Paths(sys.modules[__name__]),
             budget=self._budget,
@@ -345,6 +364,7 @@ class ClmAgent(BaseAgent):
             context_budget_tokens=self.context_budget_tokens or 0,
         )
         self._host_mirror = self._ctx.host_mirror
+        # 任务模板包装本次题目。恢复组件负责读取上次状态，检查点组件负责定期保存本次状态。
         self.instance_template = _load_instance_template(task_template)
         self._resume = ResumeState(resume_from)
         self._ckpt = Checkpointer(logs_dir, checkpoint_interval_s)
@@ -389,6 +409,7 @@ class ClmAgent(BaseAgent):
     # the call, so a live-context edit registers as a cache-breaking divergence.
     # ------------------------------------------------------------------
     def _snap(self, messages: list[dict[str, Any]], kind: str) -> None:
+        # 按调用顺序而非任务步数编号，同一步中的多次免费编辑也能分别回看。
         step = self._snap_step
         self._snap_step += 1
         tk.record(self.logs_dir, step, messages, extra={"kind": kind})
@@ -398,6 +419,7 @@ class ClmAgent(BaseAgent):
         """Parse context_budget_tokens. ``None`` (unset) -> FAIL FAST; ``0``/``-1`` (any
         <=0) -> unlimited = the model's full context window (stored internally as 0);
         positive -> the strict token budget."""
+        # 未传预算视为配置遗漏；显式传非正数才表示关闭本地预算检查，服务端窗口仍有限制。
         if value is None:
             raise ValueError(
                 "context_budget_tokens must be set explicitly: pass a positive integer for a "
@@ -410,6 +432,7 @@ class ClmAgent(BaseAgent):
 
     # ------------------------------------------------------------------ setup
     async def setup(self, environment: BaseEnvironment) -> None:
+        # Harbor 在 run 前调用这里：先准备镜像目录和 Shell 状态，再按需安装技能、恢复沙箱文件。
         await self._ctx.setup_dirs(environment)
         if self._skills.enabled:
             await self._skills.install(
@@ -427,6 +450,7 @@ class ClmAgent(BaseAgent):
         durable trace it re-issues the same command, blows the budget again and livelocks.
         The ledger survives every rollback and every context edit, and names the commands
         whose output caused the overflow."""
+        # 回滚会让模型看不到刚执行过的命令。保留最近几条命令的简写，避免它重复获取同一大段输出。
         for m in dropped:
             for tc in m.get("tool_calls") or []:
                 try:
@@ -438,6 +462,7 @@ class ClmAgent(BaseAgent):
                     self._rolled_back_cmds.append(cmd)
         del self._rolled_back_cmds[:-5]
         content = self._budget.rollback_message(len(dropped), after, self._rolled_back_cmds)
+        # 首次回滚把记录插到原始任务之后，同时扩大回滚和镜像编辑的保护范围；以后只更新这一条。
         if self._ledger_index is None:
             self._ledger_index = self._protect
             messages.insert(self._protect, {"role": "user", "content": content})
@@ -454,21 +479,33 @@ class ClmAgent(BaseAgent):
     async def run(
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
+        # 对照 Mini-SWE-Agent：先看 ⑤ 和 ⑥，跟踪同一条 Bash 命令执行前后的 messages。
+        #   Mini：旧历史 → 追加 assistant → 执行命令 → 追加 tool
+        #   CLM ：旧历史 → 执行命令并同步可编辑历史 → 追加 assistant 和 tool
+        # ② 的预算回滚由框架触发；⑤ 的镜像编辑由模型发起。两者都能改变历史，但原因不同。
+        # ① 只做一次，②～⑦ 循环执行。continue 回到循环条件，break 进入 ⑧。
+
+        # ① 组装初始上下文。instruction 是 Harbor 给出的题目，context 用于向 Harbor 回填指标；
+        # 真正传给模型的会话历史是下面的局部变量 messages，不是参数 context。
         model = self.model_name or "anthropic/claude-haiku-4-5"
+        # 这里生成给模型看的预算文字。显式关闭本地限制时，仍受模型自身上下文窗口约束。
         budget_str = (
             # Advertise the enforced budget (strict_target), not the raw window.
             f"{self._budget.strict_target or self.context_budget_tokens} tokens"
             if self.context_budget_tokens
             else "your model's full context window"
         )
+        # 系统消息填入实际预算（通常是配置值减去预留量）和结束协议；题目则填入 user 模板。
         system_content = _SYSTEM_TEMPLATE.replace("{{context_budget}}", budget_str)
         system_content = system_content.replace(
             "{{finish_instructions}}", self.finish_policy.prompt_fragment()
         )
+        # 启用技能时，把使用说明追加到 system 末尾；技能工具由 setup 安装，通过 Bash 调用。
         if self._skills.enabled:
             system_content += "\n\n---\n\n" + self._skills.prompt_suffix()
         instance_prompt = self.instance_template.replace("{{task}}", instruction.strip())
 
+        # 新任务从 [system, user] 开始；断点恢复时再接上保留的历史。前两条不写入可编辑镜像。
         messages: list[dict[str, Any]] = self._resume.replay(
             [
                 {"role": "system", "content": system_content},
@@ -477,8 +514,11 @@ class ClmAgent(BaseAgent):
             protect=_PROTECT,
             budget_tokens=self._budget.strict_target,
         )
+        # 若从旧任务恢复，记录来源，方便追溯；这份清单不加入 messages。
         self._resume.write_manifest(self.logs_dir)
 
+        # 下面三份记录都不发给模型：timing_log 记事件和耗时，agent_step_metrics 按回复保存用量，
+        # usage_totals 累加整个任务的用量。后续压缩能缩短 messages，但不会抵消已经发生的消耗。
         timing_log: list[dict[str, Any]] = []
         agent_step_metrics: list[dict[str, Any]] = []  # per-kept-turn usage, for the ATIF export
         usage_totals = {
@@ -492,6 +532,7 @@ class ClmAgent(BaseAgent):
             "cache_creation_input_tokens": 0,
             "cached_tokens": 0,
         }
+        # n_bash 统计实际执行的命令，包含提交和免费编辑；free_ctx_turns 只统计免扣步数的编辑。
         n_bash = 0
         # Edit counters (syncs / grew / rejected) live on ContextEnv, where the edit
         # gate decides.
@@ -499,10 +540,14 @@ class ClmAgent(BaseAgent):
 
         strict_target = self._budget.strict_target
 
+        # 三个计数器不要混用：step 记已扣除的任务步数，total_iters 记进入循环的次数，
+        # n_lm_calls 记发起的逻辑查询次数。若预算检查直接叫停，本轮只增加 total_iters。
         # `step` counts TASK steps toward max_steps; a pure compaction turn is FREE (see
         # below). `total_iters` bounds ALL LLM calls so free turns can't loop unbounded.
         step = 0
         total_iters = 0
+        # max_total_iters 是循环总次数的兜底上限，给免费编辑和超限重试留出余量。
+        # 即使关闭了单独的 lm_call_cap，这个上限仍然有效。
         # Each allowed retry needs at least one extra LLM call (the forced compaction), so
         # grant headroom for them — still bounded, so a thrashing run can't loop forever.
         # lm_call_cap, when set, is checked separately.
@@ -510,18 +555,25 @@ class ClmAgent(BaseAgent):
 
         try:
             while step < self.max_steps and total_iters < max_total_iters:
+                # 例如第 1 轮只做了一次免费编辑，第 2 轮日志仍显示 Step 1，但 iter 已从 1 变为 2。
                 total_iters += 1
                 logger.info("Step %s/%s (iter %s)", step + 1, self.max_steps, total_iters)
 
+                # ② 发送前检查。先看还剩几次行动机会；临近结束时追加一条 user 消息，提醒模型收尾。
                 fin = self._finalize_nudge(step)
                 if fin is not None:
                     messages.append(fin)
 
+                # 此时还没做本轮的 token 检查。先记录当前消息；若已到检查点时间，再保存沙箱和会话以便恢复。
                 tk.record(self.logs_dir, total_iters, messages)
                 await self._ckpt.maybe(environment, messages)
 
                 # Context-limit mechanism (clm_harness.utils.budget): token gate, escalating
                 # nudges, and rollback-retry or a final turn on overflow.
+                # [CLM] ② 预算保护｜Mini 检查步数、费用和时间；这里还会按上下文长度提醒或回滚。
+                # dec.messages 是要追加的提醒，不是替换后的整段历史。
+                # dec.action 决定后续路径：continue 和 final_turn 都往下走；rollback 先缩短历史；stop 直接退出。
+                # 这里的 "continue" 是决策标签，不是 Python 的 continue，不会跳过本轮推理。
                 dec = self._budget.evaluate(messages)
                 walkthrough.debug(
                     "[01 budget] iter=%d step=%d calls=%d calibrated_tokens=%d limit=%s decision=%s notices=%d",
@@ -529,15 +581,20 @@ class ClmAgent(BaseAgent):
                     dec.action, len(dec.messages),
                 )
                 messages.extend(dec.messages)
+                # 提醒文本给模型看，诊断信息只写日志。同一个任务步可能对应多条日志记录。
                 if dec.log:
                     timing_log.append({"step": step + 1, **dec.log})
+                # 回滚只移除最近的对话记录，不撤销 Bash 对沙箱文件的修改。腾出空间后，本轮继续请求模型。
                 if dec.action == "rollback":
                     # Discard the newest turns to free room, then demand a compaction. The
                     # dropped turns are gone from `messages`, so they never reach the final
                     # trajectory; only the retry count records that they happened.
+                    # 从列表末尾原地删除消息，并避免留下没有结果的工具调用。
+                    # dropped 是移除的消息，after 是写入回滚记录之前剩余的 token 估算值。
                     dropped, after = self._budget.rollback_to_margin(
                         messages, protect=self._protect
                     )
+                    # 把刚才试过的命令简写放进受保护前缀，避免模型忘记失败原因、再次拉取同一份超长输出。
                     self._note_rollback(messages, dropped, after)
                     logger.warning(
                         "context limit hit (%d > %d): rolled back %d turn(s) to %d tokens "
@@ -547,6 +604,7 @@ class ClmAgent(BaseAgent):
                     timing_log.append(
                         {"step": step + 1, "rollback_dropped": len(dropped), "tokens_after": after}
                     )
+                # final_turn 会继续执行，给模型一次压缩或提交的机会；若下一轮仍超限且无法回滚，才会 stop。
                 if dec.action == "stop":
                     logger.warning(
                         "context budget reached (%d > %d); final turn taken; stopping so the "
@@ -555,16 +613,20 @@ class ClmAgent(BaseAgent):
                     break
                 # "final_turn": the notice is appended; fall through to let the model act.
 
+                # 即使上下文还有空间，模型调用次数也可能已用完。这里在发请求前拦截，0 表示不单独设限。
                 if self.lm_call_cap and self.n_lm_calls >= self.lm_call_cap:
                     self.hit_lm_call_cap = True
                     logger.warning("LM-call cap %d reached; stopping run", self.lm_call_cap)
                     break
 
+                # ③ 对预算检查后的历史做快照，再请求模型。免费编辑也会经过这里。
                 # Record the context actually sent this step (after gate/nudge).
+                # annotate 只补记本地计数，不改之前记录的消息；_snap 才保存经过提醒或回滚后的消息列表。
                 tk.annotate(self.logs_dir, total_iters, {"sent_tokens": tk.count_tokens(messages)[0]})
                 # Replayable snapshot of that same sent context, one per LM call.
                 self._snap(messages, "agent")
 
+                # 计时覆盖整次查询（含内部等待和重试），但 n_lm_calls 对这次查询只加 1。
                 t0 = time.monotonic()
                 self.n_lm_calls += 1
                 walkthrough.debug(
@@ -575,9 +637,11 @@ class ClmAgent(BaseAgent):
                 try:
                     response = await self._query_with_retry(model, messages)
                 except litellm.exceptions.ContextWindowExceededError:
+                    # 服务端直接拒绝超窗请求时，这条路径会停止运行；它不同于上面本地预算触发的回滚。
                     logger.warning("Context window exceeded; stopping run")
                     break
                 except Exception as exc:
+                    # 有些服务把超窗包装成普通异常，需再检查错误文本。其他错误继续抛出，仍会执行 ⑧。
                     if _is_context_overflow(exc):
                         logger.warning("Context overflow (%s); stopping run", type(exc).__name__)
                         break
@@ -586,11 +650,15 @@ class ClmAgent(BaseAgent):
 
                 # Calibrate the budget gate to the served tokenizer: the gate counts with
                 # tiktoken, and the served model's tokenizer can count noticeably more.
+                # 用服务端报告的输入 token 数校准本地估算，供之后的预算检查使用；不会改动消息正文。
                 self._budget.calibrate(response, messages)
+                # 一次回复有两种统计口径：累加到全程用量，同时提取本轮输入、输出和缓存命中数供轨迹导出。
                 self._accumulate_usage(response, usage_totals)
                 turn_metrics = response_metrics(response)
                 self.cost += pricing.completion_cost_usd(response, model)
 
+                # ④ 解析模型的下一步动作。先不把 msg 加入历史，避免它出现在自己即将编辑的镜像里。
+                # 取第一条候选回复并转成字典。只有工具调用时 content 可能为 None，统一按空字符串处理。
                 msg = response.choices[0].message.model_dump()
                 msg["content"] = msg.get("content") or ""
                 action = _extract_tool_call(msg)
@@ -600,7 +668,9 @@ class ClmAgent(BaseAgent):
                     (action.get("command") or "")[:300],
                 )
 
+                # 没有可用的工具调用：记录回复和纠正提示，扣一步后重试，不进入 Bash 执行路径。
                 if action["type"] == "no_tool_call":
+                    # 丢掉无法执行的调用，避免历史里出现没有配对结果的 tool_call；保留回复文本供下一轮参考。
                     msg.pop("tool_calls", None)
                     messages.append(msg)
                     agent_step_metrics.append(turn_metrics)
@@ -612,9 +682,11 @@ class ClmAgent(BaseAgent):
                     step += 1  # an empty (no-tool-call) turn counts (as before)
                     continue
 
+                # 兼容模型主动请求状态的情况。正常请求只声明 bash 工具，这个分支不会执行 Shell 命令。
                 if action["type"] == "context_status":
                     messages.append(msg)
                     agent_step_metrics.append(turn_metrics)
+                    # 这里直接生成对应的 tool 消息。和上面的空调用分支一样，扣一步后回到 ②，跳过 ⑤～⑦。
                     messages.append({"role": "tool",
                                      "content": self._ctx.status_line(messages, dec.token_count),
                                      "tool_call_id": action.get("tool_call_id") or ""})
@@ -623,17 +695,27 @@ class ClmAgent(BaseAgent):
                     step += 1
                     continue
 
+                # 走到这里的动作是 command 或 done。done 只是提交候选，仍需执行 Bash 后在 ⑦ 验证。
                 tool_call_id = action.get("tool_call_id") or ""
                 command = action.get("command") or ""
 
+                # ── [CLM] ⑤ 核心：执行命令时，模型可以改写旧历史 ──────────────────
+                # 跟进 ContextEnv.step：写镜像 → 执行 Bash → 读回镜像。普通命令不改镜像，历史就不变。
+                # 若模型改了镜像且编辑获准，_apply_edit 会原地替换 messages，所以这里无需接收新列表。
+                # 当前命令作为 pending 参与用量估算和输出限长，不写入镜像，避免它在执行时删掉自己。
                 obs = await self._ctx.step(command, messages, environment=environment, pending=msg)
+                # obs 是封装后的整轮结果；result 是底层命令的原始结果，包含退出码、stdout 和 stderr。
                 result = obs.result
                 exec_time = obs.exec_time
+                # touched_ctx 只表示命令看起来涉及镜像；真正决定是否免扣步数的是 ctx_changed 等条件。
                 ctx_changed = obs.ctx_changed
                 touched_ctx = obs.touched_ctx
 
+                # [CLM] ⑥ 顺序变化｜追加消息是双方共有的动作；CLM 等 ⑤ 完成后才追加本轮 assistant。
+                # 例如：旧历史中的长日志被替换为摘要 → 在摘要后的历史末尾追加本轮命令和配对的 tool 结果。
                 messages.append(msg)  # this turn's bash call (after the sync rewrite)
                 agent_step_metrics.append(turn_metrics)
+                # 给模型看的反馈 = 格式化后的命令输出 + 上下文用量 + 编辑回执（如有）。
                 tool_content = obs.render()
 
                 messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": tool_content})
@@ -643,22 +725,28 @@ class ClmAgent(BaseAgent):
                     total_iters, ctx_changed, len(messages),
                     ">".join(m.get("role", "?") for m in messages), obs.notes.strip(),
                 )
+                # 日志把推理时间与命令执行时间分开，并记录“尝试编辑”和“实际同步”，便于定位无效编辑。
                 timing_log.append(
                     {"step": step + 1, "llm_s": round(llm_time, 1), "bash_s": round(exec_time, 1),
                      "return_code": result.return_code, "ctx_touched": touched_ctx,
                      "ctx_synced": ctx_changed, "cmd": command[:200]}
                 )
 
+                # ⑦ 先判断是否结束，再决定是否扣步数。提交只结束 Agent 循环，不代表通过了任务验证。
                 submitted = self._is_successful_submit(command, result, tool_content)
                 walkthrough.debug("[08 finish] iter=%d submitted=%s", total_iters, submitted)
                 if submitted:
+                    # 提交命令和结果已经记入历史，直接退出，不再进入下面的免费编辑或普通计步分支。
                     break
 
                 # A pure compaction (mirror changed, no task output, exit 0) is context
                 # management, not progress -> it's FREE and doesn't consume a task step.
+                # 只检查命令自身的输出，忽略纯空白。obs.render() 添加的预算读数和编辑回执不影响免费判定。
                 task_output_empty = (
                     not (result.stdout or "").strip() and not (result.stderr or "").strip()
                 )
+                # [CLM] ⑦ 计步变化｜Mini 用模型调用次数检查步数上限；CLM 允许编辑只计调用、不扣任务步。
+                # 编辑生效与免扣步数是两件事：例如成功修改镜像后又打印了内容，修改保留，但仍扣一步。
                 free_turn = ctx_turn_is_free(
                     ctx_changed=bool(ctx_changed), return_code=result.return_code,
                     task_output_empty=task_output_empty,
@@ -669,14 +757,20 @@ class ClmAgent(BaseAgent):
                     free_turn, step, step if free_turn else step + 1, self.n_lm_calls,
                 )
                 if free_turn:
+                    # 只增加免费编辑计数；本轮的 total_iters、n_lm_calls 和 n_bash 都已增加。
                     free_ctx_turns += 1
                     timing_log.append(
                         {"iter": total_iters, "free_ctx_turn": True, "cmd": command[:120]}
                     )
                 else:
+                    # 普通 Bash 操作消耗一个任务步。两个分支都会回到 while 检查上限，再决定是否开始下一轮。
                     step += 1
         finally:
+            # ⑧ 正常退出或循环抛出异常都会到这里。trajectory.json 只包含最终保留的历史；
+            # 若要追踪被压缩或回滚掉的内容，应查看每次调用前保存的上下文快照。
             self.logs_dir.mkdir(parents=True, exist_ok=True)
+            # 最后一次执行的结果可能没有机会作为下一次输入，因此额外保存结束时的上下文。
+            # kind="final" 表示最终状态，不是又发起了一次推理。
             tk.record(self.logs_dir, total_iters + 1, messages, extra={"final": True})
             # Final retained context as one more snapshot on the same counter,
             # so a FLOPs replay sees the final context too.
@@ -684,6 +778,7 @@ class ClmAgent(BaseAgent):
             (self.logs_dir / "trajectory.json").write_text(
                 json.dumps(messages, indent=2, default=str) + "\n"
             )
+            # timing.json 按事件记录过程，usage.json 汇总整次运行的消耗、编辑和预算触发情况。
             (self.logs_dir / "timing.json").write_text(json.dumps(timing_log, indent=2) + "\n")
             (self.logs_dir / "usage.json").write_text(
                 json.dumps(
@@ -692,6 +787,7 @@ class ClmAgent(BaseAgent):
                         "cost_usd": self.cost,
                         "max_steps": self.max_steps,
                         "n_bash": n_bash,
+                        # n_ctx_syncs 统计获准的编辑；n_ctx_syncs_real 还要求 token 变化达到阈值，不用于判断免费。
                         "n_ctx_syncs": self._ctx.n_ctx_syncs,
                         # Syncs whose token delta clears the trivial-edit bar; raw syncs
                         # include zero-delta parse_back round-trips.
@@ -706,6 +802,7 @@ class ClmAgent(BaseAgent):
                         "n_lm_calls": self.n_lm_calls,
                         "lm_call_cap": self.lm_call_cap,
                         "hit_lm_call_cap": self.hit_lm_call_cap,
+                        # 这里记录配置的总预算，而不是 ① 中扣除预留量后展示给模型的上限。
                         "context_budget_tokens": self.context_budget_tokens,
                         "over_budget_policy": (
                             "rollback_retry" if self.max_num_retry_on_limit else "error_finalize"
@@ -722,10 +819,13 @@ class ClmAgent(BaseAgent):
                 )
                 + "\n"
             )
+            # 把整次运行的费用和输入、输出 token 总数回填到 Harbor 的 AgentContext，不是最终上下文长度。
             context.cost_usd = self.cost
             context.n_input_tokens = usage_totals["prompt_tokens"]
             context.n_output_tokens = usage_totals["completion_tokens"]
 
+            # 可选的 trajectory.ctx.json 根据逐轮快照重建压缩前后的轨迹段，并附上每轮用量和成本。
+            # 导出失败只记录警告，不会撤销前面已写出的基础日志。
             if self.emit_ctx_trajectory:
                 try:
                     export_ctx_trajectory(
@@ -751,6 +851,7 @@ class ClmAgent(BaseAgent):
                 self.n_lm_calls, n_bash, self._ctx.n_ctx_syncs, free_ctx_turns,
                 len(messages), self.logs_dir,
             )
+            # 这里只清理宿主机上用于传输镜像的临时文件，不删除已保存的轨迹或沙箱里的任务产物。
             try:  # best-effort cleanup of the host-side mirror staging file
                 self._host_mirror.unlink(missing_ok=True)
             except Exception:  # noqa: BLE001
@@ -758,6 +859,7 @@ class ClmAgent(BaseAgent):
 
     # ------------------------------------------------------------------ budget
     def _finalize_nudge(self, step: int) -> dict[str, str] | None:
+        # 按任务余量和可选的调用余量中较小者倒计时。这里只构造提醒，不直接终止循环。
         if self.finalize_nudge_turns <= 0 or self.max_steps <= 0:
             return None
         left = self.max_steps - step
@@ -782,6 +884,8 @@ class ClmAgent(BaseAgent):
 
     # ------------------------------------------------------------------- LLM
     async def _query_with_retry(self, model: str, messages: list[dict[str, Any]]) -> Any:
+        # 这层负责模型接口兼容和请求重试，不执行工具，也不负责把回复追加到历史。
+        # 一次逻辑查询可能包含多次网络尝试，外层的 n_lm_calls 只增加一次。
         api_base = self.api_base or os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE")
         # Claude models reject assistant prefill. A trailing assistant turn (possible
         # after the model edits the mirror) is delivered as a user-side block with the
@@ -796,11 +900,13 @@ class ClmAgent(BaseAgent):
                             "assistant prefill); the text is yours verbatim:]\n"
                             + tail),
             }]
+        # 认证失败、上下文超窗等错误直接交给上层；其他异常在次数限制内随机退避后重试。
         for attempt in range(1, _MAX_RETRIES + 1):
             try:
                 kwargs: dict[str, Any] = {
                     "model": model,
                     "messages": messages,
+                    # 只声明 bash 工具；编辑上下文也是普通 Bash 命令，不依赖单独的压缩工具。
                     "tools": [BASH_TOOL],
                     # Some models reject max_tokens (see utils.lm_compat).
                     token_cap_key(model): self.max_tokens,
@@ -820,6 +926,7 @@ class ClmAgent(BaseAgent):
                     kwargs.setdefault("extra_body", {})["chat_template_kwargs"] = {
                         "enable_thinking": self.enable_thinking
                     }
+                # LiteLLM 接口是同步的，放到工作线程执行，避免阻塞 Harbor 的异步事件循环。
                 return await asyncio.wait_for(
                     asyncio.to_thread(litellm.completion, **kwargs),
                     timeout=_LLM_TIMEOUT_SECONDS + _LLM_OUTER_TIMEOUT_BUFFER,
@@ -840,6 +947,7 @@ class ClmAgent(BaseAgent):
 
     @staticmethod
     def _accumulate_usage(response: Any, usage_totals: dict[str, int]) -> None:
+        # 累计各次响应报告的用量。即使历史后来被删除，已经发生的推理消耗也不会扣回。
         usage = getattr(response, "usage", None)
         if usage is None:
             return
@@ -853,6 +961,8 @@ class ClmAgent(BaseAgent):
             usage_totals["cached_tokens"] += getattr(details, "cached_tokens", 0) or 0
 
     def _is_successful_submit(self, command: str, result: Any, tool_content: str) -> bool:
+        # 默认提交须同时满足：策略允许且命令独立、退出码为 0、反馈含提交标记。
+        # open_ended 模式不接受命令主动结束任务，打印相同标记也不会停。
         return (
             self.finish_policy.is_finish_command(command)
             and getattr(result, "return_code", None) == 0

@@ -297,6 +297,8 @@ class ContextEnv:
                 baseline=baseline, after=after, before=before, rule=rule
             ), False
 
+        # [CLM] ⑤ 历史真正改变的位置。切片赋值保留列表对象，让 run 下一轮直接读到新历史；
+        # 如果写成 messages = candidate，就只会改变本方法内的局部变量。
         messages[:] = candidate
         walkthrough.debug(
             "[06 edit] accepted=True messages=%d roles=%s; pending command not appended yet",
@@ -335,4 +337,3 @@ class ContextEnv:
                 f"tokens, {len(messages)} turns]"
             )
         return note, True
-
