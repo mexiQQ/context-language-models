@@ -77,8 +77,10 @@ class ContextStepTests(unittest.IsolatedAsyncioTestCase):
         mirror = (self.workspace.root / "before.txt").read_text()
         self.assertEqual(mirror, "[[CTX_TURN 1 role=tool]]\nold verbose log")
         self.assertTrue(obs.ctx_changed)
-        # 写回原列表时，旧 tool 结果变成普通 user 文本，不再保留 tool_call_id。
-        self.assertEqual(self.messages, self.before[:2] + [{"role": "user", "content": "summary"}])
+        # 上游现在保留局部编辑的消息结构；压缩 tool 正文不会丢掉 role 和 tool_call_id。
+        expected = deepcopy(self.before)
+        expected[2]["content"] = "summary"
+        self.assertEqual(self.messages, expected)
         self.assertEqual(obs.result.stdout, "")
         self.assertIn("edit applied", obs.render())  # 回执不是 Bash 自己打印的内容。
 

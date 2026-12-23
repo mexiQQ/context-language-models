@@ -9,7 +9,7 @@ retry:
 
 datasets:
   # 填入已适配的 Harbor 数据集目录（830 个任务），不是原始问题 JSON。
-  # 检索索引、工具和 verifier 必须由任务环境提供，详见 README.md。
+  # 检索索引、工具和 verifier 必须由任务环境提供，详见 scripts/README.md。
   - path: runtime/datasets/bcp
 
 environment:

@@ -11,8 +11,8 @@ model's editable context to ``/tmp/.live_ctx/LIVE_CTX_MAIN.txt`` in the sandbox
 before each command; the model compacts by editing that file with ordinary shell
 tools (``sed``, ``python3 - <<'PY' …``, ``cat >`` …). After the command runs the
 harness reads the file back and, if it changed, maps it into the conversation via
-:func:`clm_harness.context_utils.context_string.parse_back` (protected system/task prefix pinned,
-roles recovered, result normalised to a legal message list).
+:func:`clm_harness.context_utils.context_string.reconcile_editable` (protected system/task
+prefix pinned, unchanged messages preserved, broken tool exchanges summarized).
 
 Because edits execute inside the sandbox VM (not via an in-process ``exec``), there
 is no sandboxed-code-execution concern.
@@ -57,12 +57,13 @@ from ..utils.budget import BudgetController
 from ..utils.finish_policy import SUBMIT_MARKER, FinishPolicy, is_submit_command
 from ..utils.resume import Checkpointer, ResumeState
 from ..utils.skills import SkillMount
-from ..utils.lm_compat import token_cap_key
+from ..utils.lm_compat import token_cap_key, with_reasoning_field
 from ..context_env.edit_gate import resolve_allow_edit_growth
 from ..context_env.env import ContextEnv
 from ..context_env.paths import Paths
 from ..utils.tool_schemas import BASH_TOOL
 from ..task_templates import instance_template as _load_instance_template
+from .subagents import SubagentConfig, SubagentPool
 
 os.environ.setdefault("OPENAI_API_KEY", "dummy")
 # Register public list prices so litellm can cost gateway models it doesn't know.
@@ -118,8 +119,7 @@ _REMOVED_KWARGS = frozenset({
     "gauge_v4", "extract_threshold", "gauge_solo", "gauge_sweep", "span_enforce",
     "seed", "cost_limit", "obs_offload", "authoring_harvest", "auto_apply",
     "research_ledger", "unlimited_ctx_turns", "enforce_budget",
-    "capture_prompt_token_ids", "context_tool", "subagents", "n_subagent_slots",
-    "subagent_max_steps", "subagent_lifetime_cap", "subagent_self_compact",
+    "capture_prompt_token_ids", "context_tool",
     "ctx_prompts", "ctx_metadata", "ctx_archive", "refresh_rollback_ledger",
 })
 
@@ -229,6 +229,7 @@ class ClmAgent(BaseAgent):
         # steps or LM calls left under lm_call_cap. False counts task steps only.
         finalize_on_lm_call_cap: bool | str = True,
         enable_thinking: bool = True,
+        preserve_thinking: bool | str = False,
         send_chat_template_kwargs: bool = True,
         emit_ctx_trajectory: bool = True,
         flops_model_key: str | None = None,
@@ -256,6 +257,11 @@ class ClmAgent(BaseAgent):
         # "submit" (default): the agent ends the run with the submit command.
         # "open_ended": no finish command; the run ends at its step/time limit.
         finish_policy: str = "submit",
+        subagents: bool | str = False,
+        n_subagent_slots: int = 5,
+        subagent_max_steps: int = 40,
+        subagent_lifetime_cap: int = 24,
+        subagent_self_compact: bool | str = False,
         **kwargs: Any,
     ) -> None:
         # 构造阶段只组装组件，不发起推理。Harbor 传入运行参数，具体任务文本要到 run 才拿到。
@@ -332,7 +338,14 @@ class ClmAgent(BaseAgent):
         self.n_lm_calls = 0
         self.hit_lm_call_cap = False
         self.enable_thinking = self._as_bool(enable_thinking)
+        self.preserve_thinking = self._as_bool(preserve_thinking)
         self.send_chat_template_kwargs = self._as_bool(send_chat_template_kwargs)
+        self.chat_template_kwargs: dict[str, Any] | None = None
+        if self.send_chat_template_kwargs:
+            self.chat_template_kwargs = {"enable_thinking": self.enable_thinking}
+            if self.preserve_thinking:
+                self.chat_template_kwargs["preserve_thinking"] = True
+        tk.set_chat_template_kwargs(self.chat_template_kwargs)
         self.emit_ctx_trajectory = self._as_bool(emit_ctx_trajectory)
         self.flops_model_key = flops_model_key
         self.flops_tokenizer = flops_tokenizer
@@ -348,6 +361,7 @@ class ClmAgent(BaseAgent):
         self.cost: float = 0.0
         self._skills = SkillMount(skill_dirs, skill_env_keys, skill_mount_dir)
         self._protect = _PROTECT
+        subagents = self._as_bool(subagents)
         # ContextEnv 包装 Harbor 的沙箱操作：维护镜像、执行命令、检查编辑并生成反馈。
         # 它与预算控制器共享受保护前缀的长度，初始为 system 和第一条 user 消息。
         self._ctx = ContextEnv(
@@ -360,7 +374,11 @@ class ClmAgent(BaseAgent):
             obs_cfg=_OBS_CFG,
             allow_edit_growth=self.allow_edit_growth,
             context_budget_tokens=self.context_budget_tokens or 0,
+            subagents=subagents,
         )
+        self._subs = SubagentPool(self, SubagentConfig.from_kwargs(
+            n_subagent_slots, subagent_max_steps, subagent_lifetime_cap,
+            self._as_bool(subagent_self_compact))) if subagents else None
         self._host_mirror = self._ctx.host_mirror
         # 任务模板包装本次题目。恢复组件负责读取上次状态，检查点组件负责定期保存本次状态。
         self.instance_template = _load_instance_template(task_template)
@@ -432,6 +450,8 @@ class ClmAgent(BaseAgent):
     async def setup(self, environment: BaseEnvironment) -> None:
         # Harbor 在 run 前调用这里：先准备镜像目录和 Shell 状态，再按需安装技能、恢复沙箱文件。
         await self._ctx.setup_dirs(environment)
+        if self._subs is not None:
+            await self._subs.setup(environment)
         if self._skills.enabled:
             await self._skills.install(
                 environment, state_dir=_STATE_DIR, persistent_bash=self.persistent_bash
@@ -469,7 +489,7 @@ class ClmAgent(BaseAgent):
             self._ctx.protect = self._protect
         else:
             # An applied context edit rebuilds the protected prefix from copies
-            # (parse_back), so update the ledger where it sits in `messages` now.
+            # (reconcile_editable), so update the ledger where it sits in `messages` now.
             messages[self._ledger_index]["content"] = content
         self._retry_ledger = messages[self._ledger_index]
 
@@ -498,6 +518,8 @@ class ClmAgent(BaseAgent):
         system_content = system_content.replace(
             "{{finish_instructions}}", self.finish_policy.prompt_fragment()
         )
+        if self._subs is not None:
+            system_content += "\n\n" + self._subs.prompt_addendum()
         # 启用技能时，把使用说明追加到 system 末尾；技能工具由 setup 安装，通过 Bash 调用。
         if self._skills.enabled:
             system_content += "\n\n---\n\n" + self._skills.prompt_suffix()
@@ -700,6 +722,10 @@ class ClmAgent(BaseAgent):
                 agent_step_metrics.append(turn_metrics)
                 # 给模型看的反馈 = 格式化后的命令输出 + 上下文用量 + 编辑回执（如有）。
                 tool_content = obs.render()
+                spawned = False
+                if self._subs is not None:
+                    sub_note, spawned = await self._subs.poll(command)
+                    tool_content += sub_note
 
                 messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": tool_content})
                 n_bash += 1
@@ -724,7 +750,7 @@ class ClmAgent(BaseAgent):
                 # [CLM] ⑦ 计步变化｜Mini 用模型调用次数检查步数上限；CLM 允许编辑只计调用、不扣任务步。
                 # 编辑生效与免扣步数是两件事：例如成功修改镜像后又打印了内容，修改保留，但仍扣一步。
                 if ctx_turn_is_free(
-                    ctx_changed=bool(ctx_changed), return_code=result.return_code,
+                    ctx_changed=bool(ctx_changed) or spawned, return_code=result.return_code,
                     task_output_empty=task_output_empty,
                 ):
                     # 只增加免费编辑计数；本轮的 total_iters、n_lm_calls 和 n_bash 都已增加。
@@ -738,6 +764,8 @@ class ClmAgent(BaseAgent):
         finally:
             # ⑧ 正常退出或循环抛出异常都会到这里。trajectory.json 只包含最终保留的历史；
             # 若要追踪被压缩或回滚掉的内容，应查看每次调用前保存的上下文快照。
+            if self._subs is not None:
+                await self._subs.cancel_all()
             self.logs_dir.mkdir(parents=True, exist_ok=True)
             # 最后一次执行的结果可能没有机会作为下一次输入，因此额外保存结束时的上下文。
             # kind="final" 表示最终状态，不是又发起了一次推理。
@@ -760,7 +788,7 @@ class ClmAgent(BaseAgent):
                         # n_ctx_syncs 统计获准的编辑；n_ctx_syncs_real 还要求 token 变化达到阈值，不用于判断免费。
                         "n_ctx_syncs": self._ctx.n_ctx_syncs,
                         # Syncs whose token delta clears the trivial-edit bar; raw syncs
-                        # include zero-delta parse_back round-trips.
+                        # include zero-delta mirror edits.
                         "n_ctx_syncs_real": self._ctx.n_ctx_syncs_real,
                         # Subset of n_ctx_syncs that made context bigger (only possible
                         # under the fit gate).
@@ -784,6 +812,9 @@ class ClmAgent(BaseAgent):
                         "budget_finalized": self._budget.finalized,
                         # Hashes of the harness source, so runs can be matched to code.
                         "code_fingerprint": code_fingerprint(),
+                        **tk.exact_counting_metadata(),
+                        **(self._subs.usage_report(usage_totals, self.cost, self.n_lm_calls,
+                                                   n_bash) if self._subs is not None else {}),
                     },
                     indent=2,
                 )
@@ -793,6 +824,8 @@ class ClmAgent(BaseAgent):
             context.cost_usd = self.cost
             context.n_input_tokens = usage_totals["prompt_tokens"]
             context.n_output_tokens = usage_totals["completion_tokens"]
+            if self._subs is not None:
+                self._subs.add_to_context(context)
 
             # 可选的 trajectory.ctx.json 根据逐轮快照重建压缩前后的轨迹段，并附上每轮用量和成本。
             # 导出失败只记录警告，不会撤销前面已写出的基础日志。
@@ -812,6 +845,8 @@ class ClmAgent(BaseAgent):
                         cost_metric=self.cost_metric,
                         completion_tokens_total=usage_totals["completion_tokens"],
                         token_counter=lambda m: tk.count_tokens(m)[0],
+                        **({"subagents": self._subs.records()} if self._subs is not None
+                           else {}),
                     )
                 except Exception as exc:  # export must never crash a run
                     logger.warning("ctx-trajectory export failed: %s: %s", type(exc).__name__, exc)
@@ -865,6 +900,7 @@ class ClmAgent(BaseAgent):
                             "assistant prefill); the text is yours verbatim:]\n"
                             + tail),
             }]
+        messages = with_reasoning_field(model, api_base, messages)
         # 认证失败、上下文超窗等错误直接交给上层；其他异常在次数限制内随机退避后重试。
         for attempt in range(1, _MAX_RETRIES + 1):
             try:
@@ -887,10 +923,10 @@ class ClmAgent(BaseAgent):
                     model.startswith("anthropic/") and self.temperature is not None
                 ):
                     kwargs["top_p"] = self.top_p
-                if self.send_chat_template_kwargs:
-                    kwargs.setdefault("extra_body", {})["chat_template_kwargs"] = {
-                        "enable_thinking": self.enable_thinking
-                    }
+                if self.chat_template_kwargs is not None:
+                    kwargs.setdefault("extra_body", {})["chat_template_kwargs"] = dict(
+                        self.chat_template_kwargs
+                    )
                 # LiteLLM 接口是同步的，放到工作线程执行，避免阻塞 Harbor 的异步事件循环。
                 return await asyncio.wait_for(
                     asyncio.to_thread(litellm.completion, **kwargs),

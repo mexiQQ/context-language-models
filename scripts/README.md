@@ -37,6 +37,8 @@ BCP 和 EdgeBench 的任务路径在各自 YAML 的 `datasets[0].path` 中填写
 
 当前公开 Harbor BCP 任务有外部索引挂载、占位搜索设置、不同的默认评分流程，不能仅下载后就视为论文环境。
 本入口因此要求已准备好的任务目录，没有自动下载并启用该适配器。
+上游现已提供独立的 [BCP 复现工具](../clm/clm_harness/deep_research_tools/browsecomp_plus/README.md)，
+包含数据准备、检索和评分入口；本目录的 BCP 脚本仍使用 Harbor 任务目录接口。
 预算沿用本仓库发布配置的 28672（有效阈值 26624）；论文写的 23560 与其有差异，尚未对齐。
 
 ## EdgeBench 任务环境要求
@@ -47,7 +49,7 @@ BCP 和 EdgeBench 的任务路径在各自 YAML 的 `datasets[0].path` 中填写
 模型 API 请求在主机上执行，因此不需要向任务容器开放互联网。
 
 配置选择论文的 10 个任务，每题重复 3 次，每次上限 12 小时，默认串行，最多 360 小时任务运行时间。
-这是单 Agent 设置；本仓库公开的 `ClmAgent` 不支持论文中的 subagent 变体。
+这是单 Agent 设置；上游现已支持可选 subagent，但本配置没有启用。
 
 参考：[CLM 论文附录 E](https://arxiv.org/html/2609.37725#A5)、
 [BrowseComp-Plus](https://github.com/texttron/BrowseComp-Plus)、
