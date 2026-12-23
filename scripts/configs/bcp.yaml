@@ -1,0 +1,46 @@
+# Agent 参数沿用 clm/clm_harness/configs/bcp.yaml。
+# 论文写预算 23560；发布配置写 28672，扣 reserve 后为 26624。
+# 此处保留发布配置，不把尚未解释的差异当成严格论文复现。
+jobs_dir: runtime/benchmarks/bcp
+n_attempts: 1
+n_concurrent_trials: 1
+retry:
+  max_retries: 0
+
+datasets:
+  # 填入已适配的 Harbor 数据集目录（830 个任务），不是原始问题 JSON。
+  # 检索索引、工具和 verifier 必须由任务环境提供，详见 README.md。
+  - path: runtime/datasets/bcp
+
+environment:
+  type: docker
+  delete: true
+
+agents:
+  - import_path: clm_harness.clm_agent.harness:ClmAgent
+    model_name: openai/qwen36-27b
+    # 总时限沿用每个 task.toml 的 [agent].timeout_sec。
+    kwargs:
+      api_base: http://127.0.0.1:8000/v1
+      max_steps: 100
+      max_tokens: 4096
+      temperature: 0.7
+      top_p: 0.95
+      enable_thinking: true
+      send_chat_template_kwargs: true
+      command_timeout: 120
+      persistent_bash: true
+      observation_max_chars: 60000
+      context_budget_tokens: 28672
+      context_budget_reserve_tokens: 2048
+      nudge_ratios: "0.25,0.5,0.75"
+      persistent_nudge_ratio: 0.9
+      max_num_retry_on_limit: 6
+      retry_edit_margin_tokens: 2048
+      finalize_nudge_turns: 3
+      allow_edit_growth: shrink
+      ctx_hint: default
+      task_template: open_problems
+      cost_metric: flops
+      flops_model_key: 27b
+      flops_tokenizer: models/Qwen3.6-27B

@@ -1,0 +1,56 @@
+# Agent 参数沿用 clm/clm_harness/configs/edgebench.yaml，使用论文 EdgeBench-10 子集。
+# 需要另外准备 Harbor 适配器及 judge；原始 SForge 任务不能直接填入此处。
+jobs_dir: runtime/benchmarks/edgebench
+n_attempts: 3  # 3 次独立重复；当前 ClmAgent 不支持显式 seed 参数。
+n_concurrent_trials: 1
+retry:
+  max_retries: 0
+
+datasets:
+  - path: runtime/datasets/edgebench
+    task_names:
+      - ad_placement_optimization
+      - apple_incremental_game
+      - graph_node_classification
+      - grid_turing_robot
+      - juliet_vulnerability_analyzer
+      - openrct2_theme_park_ai
+      - schemathesis_datagen_pipeline
+      - triangulation_coloring_optimization
+      - vehicle_routing_time_windows
+      - wesnoth_tactical_ai
+
+environment:
+  type: docker
+  delete: true
+  # 每个 task.toml 应设置 [environment].network_mode = "no-network"。
+  # judge 由任务适配器隔离运行；模型 API 请求由主机上的 Agent 发出。
+
+agents:
+  - import_path: clm_harness.clm_agent.harness:ClmAgent
+    model_name: openai/qwen36-27b
+    override_timeout_sec: 43200  # 每题每次最多 12 小时；10 题 × 3 次。
+    kwargs:
+      api_base: http://127.0.0.1:8000/v1
+      max_steps: 100000
+      max_tokens: 8192
+      temperature: 0.7
+      top_p: none
+      send_chat_template_kwargs: false  # 本地 Qwen 模板默认开启 thinking。
+      command_timeout: 600
+      persistent_bash: true
+      observation_max_chars: 10000
+      context_budget_tokens: 32000
+      context_budget_reserve_tokens: 2048
+      max_num_retry_on_limit: 50
+      persistent_nudge_ratio: none
+      allow_edit_growth: fit
+      checkpoint_interval_s: 3600
+      finalize_nudge_turns: 3
+      finalize_message: "Stop now: make sure the submitted files are in their best MEASURED state on THIS turn -- promote your best verified version into the submitted paths and confirm it still builds/runs, because whatever is on disk when you stop is what the judge grades."
+      finish_policy: open_ended
+      task_template: edgebench
+      # 使用本地模型的 FLOPs 统计，替换原配置的 USD。
+      cost_metric: flops
+      flops_model_key: 27b
+      flops_tokenizer: models/Qwen3.6-27B

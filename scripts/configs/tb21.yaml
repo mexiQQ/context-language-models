@@ -1,0 +1,49 @@
+# TB2.1 的 85 题子集：按要求排除 4 个密码破解/密码分析任务。
+# 论文评测完整 89 题，本配置的分数不能直接作为论文完整评测的复现结果。
+# Agent 参数沿用 clm/clm_harness/configs/tb21.yaml。
+jobs_dir: runtime/benchmarks/tb21-subset
+n_attempts: 1
+n_concurrent_trials: 1  # 本地模型服务共享两张 GPU，串行运行任务。
+agent_timeout_multiplier: 4.0
+retry:
+  max_retries: 0
+
+datasets:
+  # 固定当前核对过的上游版本；论文未公开具体任务提交版本。
+  - repo: harbor-framework/terminal-bench-2-1@12b7565679ce5006230b820666353673a133db93
+    path: tasks
+    download_dir: runtime/datasets/tb21-12b75656
+    exclude_task_names:
+      - crack-7z-hash
+      - feal-differential-cryptanalysis
+      - feal-linear-cryptanalysis
+      - password-recovery
+
+environment:
+  type: docker
+  delete: true  # 结束后清理容器；主机上的评测结果保留。
+
+agents:
+  - import_path: clm_harness.clm_agent.harness:ClmAgent
+    model_name: openai/qwen36-27b
+    kwargs:
+      api_base: http://127.0.0.1:8000/v1
+      max_steps: 64
+      max_tokens: 4096
+      temperature: 0.7
+      top_p: none
+      # 沿用官方配置，不发送模板参数；本地 Qwen 模板默认开启 thinking。
+      send_chat_template_kwargs: false
+      command_timeout: 180
+      persistent_bash: true
+      observation_max_chars: 10000
+      context_budget_tokens: 32000
+      context_budget_reserve_tokens: 2048  # 实际阈值为 29952。
+      max_num_retry_on_limit: 0
+      persistent_nudge_ratio: none
+      allow_edit_growth: fit
+      task_template: terminal_agent_tasks
+      # 本地模型记录 FLOPs，替换原配置的 USD；不改变模型生成行为。
+      cost_metric: flops
+      flops_model_key: 27b
+      flops_tokenizer: models/Qwen3.6-27B

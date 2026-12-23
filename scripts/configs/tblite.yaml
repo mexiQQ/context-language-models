@@ -1,0 +1,43 @@
+# Harbor job 配置。Agent 参数沿用 clm/clm_harness/configs/tblite.yaml。
+# 恢复正式预算与采样设置；不沿用 walkthrough 为触发编辑而缩小的预算。
+jobs_dir: runtime/benchmarks/tblite
+n_attempts: 1
+n_concurrent_trials: 1  # 本地模型服务共享两张 GPU，先串行运行任务。
+agent_timeout_multiplier: 4.0
+retry:
+  max_retries: 0
+
+datasets:
+  # 与 walkthrough 使用同一固定提交，运行该版本的全部任务。
+  - repo: open-thoughts/OpenThoughts-TBLite@5c37b41f00ce04719a4453061076ae9f46b74b7d
+    path: .  # 任务目录位于仓库根目录。
+    download_dir: runtime/datasets/tblite-5c37b41f
+
+environment:
+  type: docker
+  delete: true  # 结束后清理容器；主机上的评测结果保留。
+
+agents:
+  - import_path: clm_harness.clm_agent.harness:ClmAgent
+    model_name: openai/qwen36-27b
+    kwargs:
+      api_base: http://127.0.0.1:8000/v1
+      max_steps: 64
+      max_tokens: 2048
+      temperature: 0.7
+      top_p: none
+      # 沿用官方配置，不发送模板参数；本地 Qwen 模板默认开启 thinking。
+      send_chat_template_kwargs: false
+      command_timeout: 180
+      persistent_bash: true
+      observation_max_chars: 10000
+      context_budget_tokens: 32000
+      context_budget_reserve_tokens: 2048  # 实际阈值为 29952。
+      max_num_retry_on_limit: 0
+      persistent_nudge_ratio: none
+      allow_edit_growth: fit  # 显式固定，避免继承其他实验的 CLM_EDIT_GATE。
+      task_template: terminal_agent_tasks
+      # 本地模型记录 FLOPs，替换原配置的 USD；不改变模型生成行为。
+      cost_metric: flops
+      flops_model_key: 27b
+      flops_tokenizer: models/Qwen3.6-27B
