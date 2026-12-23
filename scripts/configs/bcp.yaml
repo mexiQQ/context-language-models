@@ -1,46 +1,34 @@
-# Agent 参数沿用 clm/clm_harness/configs/bcp.yaml。
-# 论文写预算 23560；发布配置写 28672，扣 reserve 后为 26624。
-# 此处保留发布配置，不把尚未解释的差异当成严格论文复现。
-jobs_dir: runtime/benchmarks/bcp
-n_attempts: 1
-n_concurrent_trials: 1
-retry:
-  max_retries: 0
+# 各节直接对应上游 Python 入口的 CLI 参数；python 仅用于选择解释器。
+# Agent 参数直接使用上游 run_bcp_clm.py 的 PAPER_AGENT_KWARGS，不复制维护。
+# 预算沿用上游 28672（reserve 2048）；论文写的 23560 仍有差异。
+prepare:
+  out: runtime/datasets/bcp
 
-datasets:
-  # 填入已适配的 Harbor 数据集目录（830 个任务），不是原始问题 JSON。
-  # 检索索引、工具和 verifier 必须由任务环境提供，详见 scripts/README.md。
-  - path: runtime/datasets/bcp
+search:
+  # 检索依赖单独安装，避免改动当前模型服务的运行环境。
+  python: runtime/venvs/bcp-search/bin/python
+  data-dir: runtime/datasets/bcp
+  embed-model: Qwen/Qwen3-Embedding-8B
+  device: cuda:2  # 当前 Qwen 服务占用 GPU 0、1；GPU 2 空闲，运行前按实际情况调整。
+  host: 127.0.0.1
+  port: 8809
 
-environment:
-  type: docker
-  delete: true
+run:
+  endpoint: http://127.0.0.1:8000/v1
+  model: openai/qwen36-27b
+  search-url: http://127.0.0.1:8809
+  questions: runtime/datasets/bcp/questions.json
+  out: runtime/benchmarks/bcp
+  budget-tokenizer: models/Qwen3.6-27B
+  shard: 0
+  num-shards: 1  # 本地先串行运行；上游支持分片并行。
+  # 与上游默认值一致；需要时再主动启用。
+  exact-budget-counting: false
+  preserve-thinking: false
 
-agents:
-  - import_path: clm_harness.clm_agent.harness:ClmAgent
-    model_name: openai/qwen36-27b
-    # 总时限沿用每个 task.toml 的 [agent].timeout_sec。
-    kwargs:
-      api_base: http://127.0.0.1:8000/v1
-      max_steps: 100
-      max_tokens: 4096
-      temperature: 0.7
-      top_p: 0.95
-      enable_thinking: true
-      send_chat_template_kwargs: true
-      command_timeout: 120
-      persistent_bash: true
-      observation_max_chars: 60000
-      context_budget_tokens: 28672
-      context_budget_reserve_tokens: 2048
-      nudge_ratios: "0.25,0.5,0.75"
-      persistent_nudge_ratio: 0.9
-      max_num_retry_on_limit: 6
-      retry_edit_margin_tokens: 2048
-      finalize_nudge_turns: 3
-      allow_edit_growth: shrink
-      ctx_hint: default
-      task_template: open_problems
-      cost_metric: flops
-      flops_model_key: 27b
-      flops_tokenizer: models/Qwen3.6-27B
+grade:
+  results: runtime/benchmarks/bcp/results/strict
+  questions: runtime/datasets/bcp/questions.json
+  judge-endpoint: http://127.0.0.1:8001/v1
+  judge-model: qwen35-27b-judge  # 需单独启动 Qwen3.5-27B，评分模型独立于作答模型。
+  out: runtime/benchmarks/bcp/eval

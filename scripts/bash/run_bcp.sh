@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 先在 scripts/configs/bcp.yaml 的 datasets.path 填入已准备好的 Harbor 任务目录。
-# 运行：bash scripts/bash/run_bcp.sh
+# 复用上游 BCP 本地入口：prepare / search / run（默认）/ grade。
+# 配置见 scripts/configs/bcp.yaml；各阶段日志直接显示在当前终端。
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -9,18 +9,38 @@ export PYTHONPATH="$REPO_ROOT/clm${PYTHONPATH:+:$PYTHONPATH}"
 export OPENAI_API_KEY="${OPENAI_API_KEY:-EMPTY}"
 export LITELLM_LOCAL_MODEL_COST_MAP=True
 
-"$REPO_ROOT/.venv/bin/python" - <<'PY'
+exec "$REPO_ROOT/.venv/bin/python" - "$@" <<'PY'
+import os
+import sys
 from pathlib import Path
 import yaml
 
-config = yaml.safe_load(Path("scripts/configs/bcp.yaml").read_text())
-tasks_dir = Path(config["datasets"][0]["path"])
-if not tasks_dir.is_dir():
-    raise SystemExit(f"缺少 BCP Harbor 任务目录：{tasks_dir}。准备要求见 scripts/README.md。")
-count = len(list(tasks_dir.glob("*/task.toml")))
-if count != 830:
-    raise SystemExit(f"BCP 应包含 830 个任务，当前找到 {count} 个；请检查 datasets.path。")
-PY
+tools_dir = Path("clm/clm_harness/deep_research_tools")
+entries = {
+    "prepare": tools_dir / "browsecomp_plus/prepare_data.py",
+    "search": tools_dir / "search_server.py",
+    "run": tools_dir / "browsecomp_plus/run_bcp_clm.py",
+    "grade": tools_dir / "browsecomp_plus/grade_bcp.py",
+}
+action = sys.argv[1] if len(sys.argv) > 1 else "run"
+if action in ("-h", "--help"):
+    print("用法：bash scripts/bash/run_bcp.sh [prepare|search|run|grade] [上游 CLI 参数]")
+    print("配置：scripts/configs/bcp.yaml；例如 run --limit 1 或 prepare --help。")
+    raise SystemExit(0)
+if action not in entries:
+    raise SystemExit(f"未知阶段：{action}；可选 prepare、search、run、grade。")
 
-exec "$REPO_ROOT/.venv/bin/python" -m clm_harness.cli run \
-  --config "$REPO_ROOT/scripts/configs/bcp.yaml" "$@"
+options = yaml.safe_load(Path("scripts/configs/bcp.yaml").read_text())[action]
+python = options.pop("python", sys.executable)
+if not Path(python).is_file():
+    raise SystemExit(f"缺少 Python 环境：{python}；准备步骤见 scripts/README.md。")
+command = [python, str(entries[action])]
+for name, value in options.items():
+    if value is None or value is False:
+        continue
+    command.append("--" + name)
+    if value is not True:
+        command.append(str(value))
+command.extend(sys.argv[2:])
+os.execv(python, command)
+PY
