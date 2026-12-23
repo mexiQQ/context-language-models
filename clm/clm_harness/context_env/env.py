@@ -12,6 +12,7 @@ the command, reconcile the edit, and append the readout.
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 import time
@@ -38,6 +39,7 @@ TRIVIAL_EDIT_FRACTION = 0.01
 # A command that names the context directory only through one of these path parts is not
 # an attempt to edit the mirror, so it gets no "your edit matched nothing" note.
 _NOT_AN_EDIT = ("SUBCTX", "finished_subagents", "subagents")
+walkthrough = logging.getLogger("clm_harness.walkthrough")
 
 
 class ContextEnv:
@@ -189,6 +191,11 @@ class ContextEnv:
     ) -> StepResult:
         p = self.paths
         rendered = await self.write_mirror(environment, messages)
+        walkthrough.debug(
+            "[04 mirror] history_messages=%d protected=%d mirror_chars=%d pending_id=%s",
+            len(messages), self.protect, len(rendered),
+            ((pending or {}).get("tool_calls") or [{}])[0].get("id"),
+        )
         self.turns_since_edit += 1
 
         t1 = time.monotonic()
@@ -199,6 +206,12 @@ class ContextEnv:
             p.ctx_dir in command and not any(s in command for s in _NOT_AN_EDIT)
         )
         read_back = await self.read_mirror(environment)
+        walkthrough.debug(
+            "[05 bash] rc=%s stdout_chars=%d stderr_chars=%d file_changed=%s stdout[:160]=%r stderr[:160]=%r",
+            result.return_code, len(result.stdout or ""), len(result.stderr or ""),
+            read_back is not None and read_back.strip() != rendered.strip(),
+            (result.stdout or "")[:160], (result.stderr or "")[:160],
+        )
         before = tk.count_tokens(messages)[0]
         limit = self.budget.strict_target or self.context_budget_tokens or 0
         edit_rec: dict[str, Any] = {
@@ -270,16 +283,25 @@ class ContextEnv:
         after = tk.count_tokens(candidate)[0]
         baseline = tk.count_tokens(parse_back(rendered, messages[:self.protect]))[0]
         edit_rec.update(before=baseline, after=after)
+        walkthrough.debug(
+            "[06 candidate] messages=%d->%d normalized_tokens=%d->%d limit=%d text[:240]=%r",
+            len(messages), len(candidate), baseline, after, limit, read_back[:240],
+        )
         if after > baseline and not edit_gate.may_grow(
             allow_growth=self.allow_edit_growth, limit=limit, after=after
         ):
             self.n_ctx_rejected += 1
+            walkthrough.debug("[06 edit] accepted=False; messages unchanged")
             rule = edit_gate.reject_rule(allow_growth=self.allow_edit_growth, limit=limit)
             return edit_gate.rejected_note(
                 baseline=baseline, after=after, before=before, rule=rule
             ), False
 
         messages[:] = candidate
+        walkthrough.debug(
+            "[06 edit] accepted=True messages=%d roles=%s; pending command not appended yet",
+            len(messages), ">".join(m.get("role", "?") for m in messages),
+        )
         self.n_ctx_syncs += 1
         # Delta measured baseline-vs-after, both round-tripped through render/parse, so
         # the comparison uses one ruler.

@@ -69,6 +69,8 @@ os.environ.setdefault("OPENAI_API_KEY", "dummy")
 pricing.register_default_prices()
 
 logger = logging.getLogger(__name__)
+# 走读测试单独开启此 logger；阶段摘要不进入模型的 messages。
+walkthrough = logging.getLogger("clm_harness.walkthrough")
 
 
 _PROMPTS_PATH = Path(__file__).resolve().parent / "prompts.yaml"
@@ -521,6 +523,11 @@ class ClmAgent(BaseAgent):
                 # Context-limit mechanism (clm_harness.utils.budget): token gate, escalating
                 # nudges, and rollback-retry or a final turn on overflow.
                 dec = self._budget.evaluate(messages)
+                walkthrough.debug(
+                    "[01 budget] iter=%d step=%d calls=%d calibrated_tokens=%d limit=%s decision=%s notices=%d",
+                    total_iters, step, self.n_lm_calls, dec.token_count, strict_target,
+                    dec.action, len(dec.messages),
+                )
                 messages.extend(dec.messages)
                 if dec.log:
                     timing_log.append({"step": step + 1, **dec.log})
@@ -560,6 +567,11 @@ class ClmAgent(BaseAgent):
 
                 t0 = time.monotonic()
                 self.n_lm_calls += 1
+                walkthrough.debug(
+                    "[02 request] iter=%d step=%d call=%d messages=%d roles=%s",
+                    total_iters, step, self.n_lm_calls, len(messages),
+                    ">".join(m.get("role", "?") for m in messages),
+                )
                 try:
                     response = await self._query_with_retry(model, messages)
                 except litellm.exceptions.ContextWindowExceededError:
@@ -582,6 +594,11 @@ class ClmAgent(BaseAgent):
                 msg = response.choices[0].message.model_dump()
                 msg["content"] = msg.get("content") or ""
                 action = _extract_tool_call(msg)
+                walkthrough.debug(
+                    "[03 action] iter=%d type=%s tool_call_id=%s command[:300]=%r",
+                    total_iters, action["type"], action.get("tool_call_id"),
+                    (action.get("command") or "")[:300],
+                )
 
                 if action["type"] == "no_tool_call":
                     msg.pop("tool_calls", None)
@@ -621,13 +638,20 @@ class ClmAgent(BaseAgent):
 
                 messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": tool_content})
                 n_bash += 1
+                walkthrough.debug(
+                    "[07 append] iter=%d ctx_changed=%s messages=%d roles=%s receipt=%r",
+                    total_iters, ctx_changed, len(messages),
+                    ">".join(m.get("role", "?") for m in messages), obs.notes.strip(),
+                )
                 timing_log.append(
                     {"step": step + 1, "llm_s": round(llm_time, 1), "bash_s": round(exec_time, 1),
                      "return_code": result.return_code, "ctx_touched": touched_ctx,
                      "ctx_synced": ctx_changed, "cmd": command[:200]}
                 )
 
-                if self._is_successful_submit(command, result, tool_content):
+                submitted = self._is_successful_submit(command, result, tool_content)
+                walkthrough.debug("[08 finish] iter=%d submitted=%s", total_iters, submitted)
+                if submitted:
                     break
 
                 # A pure compaction (mirror changed, no task output, exit 0) is context
@@ -635,10 +659,16 @@ class ClmAgent(BaseAgent):
                 task_output_empty = (
                     not (result.stdout or "").strip() and not (result.stderr or "").strip()
                 )
-                if ctx_turn_is_free(
+                free_turn = ctx_turn_is_free(
                     ctx_changed=bool(ctx_changed), return_code=result.return_code,
                     task_output_empty=task_output_empty,
-                ):
+                )
+                walkthrough.debug(
+                    "[09 count] iter=%d changed=%s rc=%s empty=%s free=%s step=%d->%d calls=%d",
+                    total_iters, ctx_changed, result.return_code, task_output_empty,
+                    free_turn, step, step if free_turn else step + 1, self.n_lm_calls,
+                )
+                if free_turn:
                     free_ctx_turns += 1
                     timing_log.append(
                         {"iter": total_iters, "free_ctx_turn": True, "cmd": command[:120]}
@@ -716,6 +746,11 @@ class ClmAgent(BaseAgent):
                 except Exception as exc:  # export must never crash a run
                     logger.warning("ctx-trajectory export failed: %s: %s", type(exc).__name__, exc)
 
+            walkthrough.debug(
+                "[10 saved] calls=%d bash=%d edits=%d free=%d messages=%d logs=%s",
+                self.n_lm_calls, n_bash, self._ctx.n_ctx_syncs, free_ctx_turns,
+                len(messages), self.logs_dir,
+            )
             try:  # best-effort cleanup of the host-side mirror staging file
                 self._host_mirror.unlink(missing_ok=True)
             except Exception:  # noqa: BLE001
