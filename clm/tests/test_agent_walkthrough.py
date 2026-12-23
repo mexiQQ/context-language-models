@@ -9,11 +9,12 @@ VS Code：选择 “CLM: Qwen 27B walkthrough”，在 agent.run 处打断点，
     bash local_ops/qwen36/start.sh
 需要 Docker 和网络：下载固定版本的官方任务，首次运行构建其镜像。
 
-关键断点：harness.run 的 [03 action]、[07 append]、if free_turn；
+关键断点：harness.run 的 _extract_tool_call、messages.append、ctx_turn_is_free；
 ContextEnv._apply_edit 的 messages[:] = candidate（按 F10 看历史替换）。
 观察 messages、step（已消耗任务步数）、total_iters、self.n_lm_calls。
 普通终端任务不一定触发上下文编辑；verifier.verify 处可进入官方评分流程。
-阶段信息只输出到命令行，测试文件和 Agent 自带日志随临时目录自动删除。
+阶段信息输出到命令行；本次运行保留在 runtime/walkthrough/ 下的独立目录。
+trial/agent/ 保存 trajectory 和逐轮快照，ctx_edits/ 单独保存上下文编辑前后的差异。
 """
 
 import json
@@ -42,6 +43,7 @@ class AgentWalkthroughTests(unittest.IsolatedAsyncioTestCase):
         from harbor.models.trial.paths import TrialPaths
         from harbor.tasks.client import TaskClient
         from harbor.verifier.verifier import Verifier
+        from walkthrough_artifacts import extract_ctx_edits
 
         api_base = os.environ.get("CLM_API_BASE", "http://127.0.0.1:8000/v1").rstrip("/")
         model = os.environ.get("CLM_MODEL", "openai/qwen36-27b")
@@ -50,10 +52,14 @@ class AgentWalkthroughTests(unittest.IsolatedAsyncioTestCase):
             served_models = [item["id"] for item in json.load(response)["data"]]
         self.assertIn(model.removeprefix("openai/"), served_models)
 
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="qwen-walkthrough-")))
+        # 用户要求保留走读结果；每次创建独立目录，避免覆盖上一轮 trajectory。
+        runs_dir = Path(__file__).resolve().parents[2] / "runtime" / "walkthrough"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="qwen-walkthrough-", dir=runs_dir))
         paths = TrialPaths(trial_dir=root / "trial")
         paths.mkdir()
         print(f"\n真实模型：{model} @ {api_base}", flush=True)
+        print(f"运行结果：{root}", flush=True)
 
         # 固定官方任务版本；只把题目和环境交给 Agent，评分脚本在结束后才上传。
         downloaded = await TaskClient().download_tasks(
@@ -97,6 +103,7 @@ class AgentWalkthroughTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(agent._host_mirror.unlink, missing_ok=True)
         await agent.setup(environment)  # [断点 1] 进入真实环境初始化。
         await agent.run(task.instruction, environment, context)  # [断点 2] 真实模型主循环。
+        extract_ctx_edits(paths.agent_dir)
 
         verifier = Verifier(task=task, trial_paths=paths, environment=environment)
         result = await verifier.verify()  # [断点 3] 官方测试检查模型写出的程序。
