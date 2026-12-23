@@ -7,3 +7,5 @@ clm_icl_runs/
 results/
 .env
 tools/
+.history/
+.lh/

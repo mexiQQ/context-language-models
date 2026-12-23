@@ -13,12 +13,11 @@
                 "PYTHONPATH": "${workspaceFolder}/clm",
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True",
                 "CLM_RUN_QWEN_TEST": "1",
-                "CLM_WALKTHROUGH_TRACE": "1",
                 "CLM_API_BASE": "http://127.0.0.1:8000/v1",
                 "CLM_MODEL": "openai/qwen36-27b"
             },
             "console": "integratedTerminal",
-            "justMyCode": true
+            "justMyCode": false
         }
     ]
 }

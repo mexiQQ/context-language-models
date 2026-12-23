@@ -69,8 +69,6 @@ os.environ.setdefault("OPENAI_API_KEY", "dummy")
 pricing.register_default_prices()
 
 logger = logging.getLogger(__name__)
-# 走读测试单独开启此 logger；阶段摘要不进入模型的 messages。
-walkthrough = logging.getLogger("clm_harness.walkthrough")
 
 
 _PROMPTS_PATH = Path(__file__).resolve().parent / "prompts.yaml"
@@ -575,11 +573,6 @@ class ClmAgent(BaseAgent):
                 # dec.action 决定后续路径：continue 和 final_turn 都往下走；rollback 先缩短历史；stop 直接退出。
                 # 这里的 "continue" 是决策标签，不是 Python 的 continue，不会跳过本轮推理。
                 dec = self._budget.evaluate(messages)
-                walkthrough.debug(
-                    "[01 budget] iter=%d step=%d calls=%d calibrated_tokens=%d limit=%s decision=%s notices=%d",
-                    total_iters, step, self.n_lm_calls, dec.token_count, strict_target,
-                    dec.action, len(dec.messages),
-                )
                 messages.extend(dec.messages)
                 # 提醒文本给模型看，诊断信息只写日志。同一个任务步可能对应多条日志记录。
                 if dec.log:
@@ -629,11 +622,6 @@ class ClmAgent(BaseAgent):
                 # 计时覆盖整次查询（含内部等待和重试），但 n_lm_calls 对这次查询只加 1。
                 t0 = time.monotonic()
                 self.n_lm_calls += 1
-                walkthrough.debug(
-                    "[02 request] iter=%d step=%d call=%d messages=%d roles=%s",
-                    total_iters, step, self.n_lm_calls, len(messages),
-                    ">".join(m.get("role", "?") for m in messages),
-                )
                 try:
                     response = await self._query_with_retry(model, messages)
                 except litellm.exceptions.ContextWindowExceededError:
@@ -662,11 +650,6 @@ class ClmAgent(BaseAgent):
                 msg = response.choices[0].message.model_dump()
                 msg["content"] = msg.get("content") or ""
                 action = _extract_tool_call(msg)
-                walkthrough.debug(
-                    "[03 action] iter=%d type=%s tool_call_id=%s command[:300]=%r",
-                    total_iters, action["type"], action.get("tool_call_id"),
-                    (action.get("command") or "")[:300],
-                )
 
                 # 没有可用的工具调用：记录回复和纠正提示，扣一步后重试，不进入 Bash 执行路径。
                 if action["type"] == "no_tool_call":
@@ -720,11 +703,6 @@ class ClmAgent(BaseAgent):
 
                 messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": tool_content})
                 n_bash += 1
-                walkthrough.debug(
-                    "[07 append] iter=%d ctx_changed=%s messages=%d roles=%s receipt=%r",
-                    total_iters, ctx_changed, len(messages),
-                    ">".join(m.get("role", "?") for m in messages), obs.notes.strip(),
-                )
                 # 日志把推理时间与命令执行时间分开，并记录“尝试编辑”和“实际同步”，便于定位无效编辑。
                 timing_log.append(
                     {"step": step + 1, "llm_s": round(llm_time, 1), "bash_s": round(exec_time, 1),
@@ -733,9 +711,7 @@ class ClmAgent(BaseAgent):
                 )
 
                 # ⑦ 先判断是否结束，再决定是否扣步数。提交只结束 Agent 循环，不代表通过了任务验证。
-                submitted = self._is_successful_submit(command, result, tool_content)
-                walkthrough.debug("[08 finish] iter=%d submitted=%s", total_iters, submitted)
-                if submitted:
+                if self._is_successful_submit(command, result, tool_content):
                     # 提交命令和结果已经记入历史，直接退出，不再进入下面的免费编辑或普通计步分支。
                     break
 
@@ -747,16 +723,10 @@ class ClmAgent(BaseAgent):
                 )
                 # [CLM] ⑦ 计步变化｜Mini 用模型调用次数检查步数上限；CLM 允许编辑只计调用、不扣任务步。
                 # 编辑生效与免扣步数是两件事：例如成功修改镜像后又打印了内容，修改保留，但仍扣一步。
-                free_turn = ctx_turn_is_free(
+                if ctx_turn_is_free(
                     ctx_changed=bool(ctx_changed), return_code=result.return_code,
                     task_output_empty=task_output_empty,
-                )
-                walkthrough.debug(
-                    "[09 count] iter=%d changed=%s rc=%s empty=%s free=%s step=%d->%d calls=%d",
-                    total_iters, ctx_changed, result.return_code, task_output_empty,
-                    free_turn, step, step if free_turn else step + 1, self.n_lm_calls,
-                )
-                if free_turn:
+                ):
                     # 只增加免费编辑计数；本轮的 total_iters、n_lm_calls 和 n_bash 都已增加。
                     free_ctx_turns += 1
                     timing_log.append(
@@ -846,11 +816,6 @@ class ClmAgent(BaseAgent):
                 except Exception as exc:  # export must never crash a run
                     logger.warning("ctx-trajectory export failed: %s: %s", type(exc).__name__, exc)
 
-            walkthrough.debug(
-                "[10 saved] calls=%d bash=%d edits=%d free=%d messages=%d logs=%s",
-                self.n_lm_calls, n_bash, self._ctx.n_ctx_syncs, free_ctx_turns,
-                len(messages), self.logs_dir,
-            )
             # 这里只清理宿主机上用于传输镜像的临时文件，不删除已保存的轨迹或沙箱里的任务产物。
             try:  # best-effort cleanup of the host-side mirror staging file
                 self._host_mirror.unlink(missing_ok=True)
